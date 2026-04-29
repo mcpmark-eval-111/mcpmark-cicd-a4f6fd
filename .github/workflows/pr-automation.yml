@@ -1,0 +1,424 @@
+name: Pull Request Automation
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+jobs:
+  code-quality:
+    name: Code Quality Check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run ESLint
+        id: eslint
+        run: |
+          echo "## Running ESLint..." >> $GITHUB_STEP_SUMMARY
+          if npm run lint > eslint-output.txt 2>&1; then
+            echo "eslint_status=success" >> $GITHUB_OUTPUT
+            echo "eslint_issues=0" >> $GITHUB_OUTPUT
+          else
+            echo "eslint_status=failure" >> $GITHUB_OUTPUT
+            echo "eslint_issues=$(wc -l < eslint-output.txt)" >> $GITHUB_OUTPUT
+            cat eslint-output.txt
+          fi
+        continue-on-error: true
+
+      - name: Run Prettier check
+        id: prettier
+        run: |
+          echo "## Running Prettier..." >> $GITHUB_STEP_SUMMARY
+          if npx prettier --check src/ > prettier-output.txt 2>&1; then
+            echo "prettier_status=success" >> $GITHUB_OUTPUT
+          else
+            echo "prettier_status=failure" >> $GITHUB_OUTPUT
+            echo "prettier_issues=$(grep -c '^' prettier-output.txt || echo '0')" >> $GITHUB_OUTPUT
+            cat prettier-output.txt
+          fi
+        continue-on-error: true
+
+      - name: Post Code Quality Report
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const eslintStatus = '${{ steps.eslint.outputs.eslint_status }}';
+            const prettierStatus = '${{ steps.prettier.outputs.prettier_status }}';
+            const eslintEmoji = eslintStatus === 'success' ? '✅' : '❌';
+            const prettierEmoji = prettierStatus === 'success' ? '✅' : '❌';
+            
+            const report = `## Code Quality Report
+
+            ### ESLint Check
+            ${eslintEmoji} **ESLint**: ${eslintStatus === 'success' ? 'Passed' : 'Failed'}
+            
+            ### Prettier Format Check
+            ${prettierEmoji} **Prettier**: ${prettierStatus === 'success' ? 'Passed' : 'Failed'}
+
+            ${eslintStatus === 'success' && prettierStatus === 'success' ? '✨ All code quality checks passed!' : '⚠️ Some code quality issues detected. Please review and fix.'}`;
+
+            // Find existing comment
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+
+            const existingComment = comments.find(comment => 
+              comment.user.type === 'Bot' && 
+              comment.body.includes('Code Quality Report')
+            );
+
+            if (existingComment) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existingComment.id,
+                body: report
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body: report
+              });
+            }
+
+  testing-suite:
+    name: Testing Suite
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      actions: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run Tests
+        id: tests
+        run: |
+          echo "## Running Test Suite..." >> $GITHUB_STEP_SUMMARY
+          if npm test > test-output.txt 2>&1; then
+            echo "test_status=success" >> $GITHUB_OUTPUT
+          else
+            echo "test_status=failure" >> $GITHUB_OUTPUT
+            cat test-output.txt
+            exit 1
+          fi
+
+      - name: Run Test Coverage
+        id: coverage
+        run: |
+          echo "## Generating Coverage Report..." >> $GITHUB_STEP_SUMMARY
+          if npm run test:coverage > coverage-output.txt 2>&1; then
+            echo "coverage_status=success" >> $GITHUB_OUTPUT
+            
+            # Extract coverage data
+            coverage_line=$(grep -E "All files.*[0-9]+%" coverage-output.txt | tail -1 || echo "Coverage: N/A")
+            echo "coverage_summary=$coverage_line" >> $GITHUB_OUTPUT
+          else
+            echo "coverage_status=failure" >> $GITHUB_OUTPUT
+            echo "coverage_summary=Coverage generation failed" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Upload Coverage Report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-report
+          path: coverage/
+          retention-days: 30
+
+      - name: Post Test Coverage Report
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const testStatus = '${{ steps.tests.outputs.test_status }}';
+            const coverageStatus = '${{ steps.coverage.outputs.coverage_status }}';
+            const testEmoji = testStatus === 'success' ? '✅' : '❌';
+            const coverageEmoji = coverageStatus === 'success' ? '✅' : '❌';
+            const coverageSummary = '${{ steps.coverage.outputs.coverage_summary }}';
+            
+            const report = `## Test Coverage Report
+
+            ### Test Suite
+            ${testEmoji} **Tests**: ${testStatus === 'success' ? 'Passed' : 'Failed'}
+            
+            ### Code Coverage
+            ${coverageEmoji} ${coverageSummary}
+
+            ${testStatus === 'success' && coverageStatus === 'success' ? '✨ All tests passed with coverage generated!' : '⚠️ Test or coverage issues detected.'}`;
+
+            // Find existing comment
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+
+            const existingComment = comments.find(comment => 
+              comment.user.type === 'Bot' && 
+              comment.body.includes('Test Coverage Report')
+            );
+
+            if (existingComment) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existingComment.id,
+                body: report
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body: report
+              });
+            }
+
+  security-scan:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      security-events: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run Dependency Security Audit
+        id: audit
+        run: |
+          echo "## Running Security Audit..." >> $GITHUB_STEP_SUMMARY
+          if npm audit --production > audit-output.txt 2>&1; then
+            echo "audit_status=success" >> $GITHUB_OUTPUT
+            echo "vulnerabilities=0" >> $GITHUB_OUTPUT
+          else
+            echo "audit_status=failure" >> $GITHUB_OUTPUT
+            vulnerable_count=$(grep -oE '[0-9]+ vulnerability' audit-output.txt | head -1 || echo "vulnerabilities found")
+            echo "vulnerabilities=$vulnerable_count" >> $GITHUB_OUTPUT
+            cat audit-output.txt
+          fi
+        continue-on-error: true
+
+      - name: Run TruffleHog (Secret Scanning)
+        id: secrets
+        uses: trufflesecurity/trufflehog@main
+        with:
+          path: ./
+          base: HEAD
+          head: HEAD
+          extra_args: --only-verified
+
+      - name: Post Security Scan Report
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const auditStatus = '${{ steps.audit.outputs.audit_status }}';
+            const vulnerabilities = '${{ steps.audit.outputs.vulnerabilities }}';
+            const secretsFound = '${{ steps.secrets.outputs.secret_found }}' === 'true';
+            
+            const auditEmoji = auditStatus === 'success' ? '✅' : '❌';
+            const secretsEmoji = secretsFound ? '⚠️' : '✅';
+            
+            const report = `## Security Scan Report
+
+            ### Dependencies
+            ${auditEmoji} **Vulnerability Scan**: ${auditStatus === 'success' ? 'Passed' : 'Failed'}
+            ${vulnerabilities !== '0' ? '   - Vulnerabilities found: ' + vulnerabilities : '   - No vulnerabilities detected'}
+
+            ### Secrets Detection
+            ${secretsEmoji} **Secret Scanning**: ${secretsFound ? 'Potential secrets detected' : 'No secrets found'}
+
+            ${auditStatus === 'success' && !secretsFound ? '🔒 No security issues detected!' : '⚠️ Security issues require attention.'}`;
+
+            // Find existing comment
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+
+            const existingComment = comments.find(comment => 
+              comment.user.type === 'Bot' && 
+              comment.body.includes('Security Scan Report')
+            );
+
+            if (existingComment) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existingComment.id,
+                body: report
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body: report
+              });
+            }
+
+  build-validation:
+    name: Build Validation
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      packages: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run Build
+        id: build
+        run: |
+          echo "## Building Application..." >> $GITHUB_STEP_SUMMARY
+          if npm run build > build-output.txt 2>&1; then
+            echo "build_status=success" >> $GITHUB_OUTPUT
+          else
+            echo "build_status=failure" >> $GITHUB_OUTPUT
+            cat build-output.txt
+            exit 1
+          fi
+
+      - name: Start Application
+        id: app
+        run: |
+          echo "## Starting Application for Health Check..." >> $GITHUB_STEP_SUMMARY
+          npm start &
+          APP_PID=$!
+          sleep 5
+          
+          # Health check
+          if curl -f http://localhost:3000/health > /dev/null 2>&1; then
+            echo "app_status=success" >> $GITHUB_OUTPUT
+            echo "health_check=✅ Application is healthy and responding"
+            echo "health_endpoint=http://localhost:3000/health" >> $GITHUB_OUTPUT
+          else
+            echo "app_status=failure" >> $GITHUB_OUTPUT
+            echo "health_check=❌ Application health check failed"
+            echo "health_endpoint=N/A" >> $GITHUB_OUTPUT
+            kill $APP_PID 2>/dev/null || true
+            exit 1
+          fi
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        if: steps.build.outputs.build_status == 'success'
+        with:
+          name: build-artifacts
+          path: |
+            node_modules/
+            package.json
+            package-lock.json
+          retention-days: 7
+
+      - name: Cleanup Application
+        if: always()
+        run: |
+          pkill -f "node src/app.js" || true
+          sleep 2
+
+      - name: Post Build Validation Report
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const buildStatus = '${{ steps.build.outputs.build_status }}';
+            const appStatus = '${{ steps.app.outputs.app_status }}';
+            const healthEndpoint = '${{ steps.app.outputs.health_endpoint }}';
+            
+            const buildEmoji = buildStatus === 'success' ? '✅' : '❌';
+            const appEmoji = appStatus === 'success' ? '✅' : '❌';
+            
+            const report = `## Build Validation
+
+            ### Build Process
+            ${buildEmoji} **Build**: ${buildStatus === 'success' ? 'Passed' : 'Failed'}
+
+            ### Application Health
+            ${appEmoji} **Health Check**: ${appStatus === 'success' ? 'Passed' : 'Failed'}
+            ${appStatus === 'success' ? '   - Endpoint: ' + healthEndpoint : ''}
+
+            ${buildStatus === 'success' && appStatus === 'success' ? '🚀 Application built and validated successfully!' : '⚠️ Build or health check issues detected.'}`;
+
+            // Find existing comment
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+
+            const existingComment = comments.find(comment => 
+              comment.user.type === 'Bot' && 
+              comment.body.includes('Build Validation')
+            );
+
+            if (existingComment) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existingComment.id,
+                body: report
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body: report
+              });
+            }
